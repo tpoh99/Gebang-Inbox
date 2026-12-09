@@ -1,0 +1,19 @@
+name = "gebang-inbox"
+main = "src/worker.js"
+compatibility_date = "2026-11-27"
+workers_dev = true
+preview_urls = false
+routes = [{ pattern = "mail.hihu.biz.id", custom_domain = true }]
+[observability]
+enabled = true
+[vars]
+RETENTION_DAYS = "30"
+MAIL_DOMAIN = "hihu.biz.id"
+MAIN_ADDRESS = "mas@hihu.biz.id"
+[[d1_databases]]
+binding = "DB"
+database_name = "gebang-inbox-db"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+[triggers]
+crons = ["17 20 * * *"]
