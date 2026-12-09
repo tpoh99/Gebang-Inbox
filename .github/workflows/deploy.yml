@@ -18,12 +18,15 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
           set -e
-          DB_JSON=$(npx wrangler d1 list --json || echo '[]')
-          DB_ID=$(echo "$DB_JSON" | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{const a=JSON.parse(d);const f=a.find(x=>x.name==='gebang-inbox-db');console.log(f?f.uuid:'')}catch(e){console.log('')}})")
+          CREATE_OUT=$(npx wrangler d1 create gebang-inbox-db 2>&1 || true)
+          echo "$CREATE_OUT"
+          DB_ID=$(echo "$CREATE_OUT" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n 1)
           if [ -z "$DB_ID" ]; then
-            CREATE_JSON=$(npx wrangler d1 create gebang-inbox-db --json)
-            DB_ID=$(echo "$CREATE_JSON" | node -e "let d='';process.stdin.on('data',c=>d+=c).on('end',()=>{try{console.log(JSON.parse(d).uuid)}catch(e){console.log('')}})")
+            echo "Database mungkin sudah ada, cari dari daftar..."
+            DB_ID=$(npx wrangler d1 list 2>&1 | grep "gebang-inbox-db" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n 1)
           fi
+          if [ -z "$DB_ID" ]; then echo "Gagal mendapatkan D1 ID"; exit 1; fi
+          echo "D1 ID: $DB_ID"
           sed -i "s/00000000-0000-0000-0000-000000000000/$DB_ID/" wrangler.toml
           npx wrangler d1 migrations apply gebang-inbox-db --remote
           npx wrangler deploy
