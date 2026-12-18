@@ -6932,6 +6932,38 @@ function normalizeReadEmail(input, env) {
   const local = normalizeLocal(baseAddress(s), env);
   return local ? `${local}@${mailDomain(env)}` : null;
 }
+// Email HTML-only (mis. Meta) text_body/snippet-nya kosong dan kodenya hanya ada
+// di html_body, jadi HTML perlu diubah jadi teks biasa dulu: blok script/style
+// dibuang utuh, elemen blok jadi baris baru, tag lain dilepas, entity di-decode.
+function stripHtmlToText(html) {
+  if (!html) return "";
+  let s = String(html)
+    .replace(/<!--[\s\S]*?-->/g, " ")
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ")
+    .replace(/<(script|style)\b[^>]*>[\s\S]*$/gi, " ") // blok tak tertutup (HTML terpotong)
+    .replace(/<br\s*\/?>/gi, "\n")
+    .replace(/<\/(p|div|tr|li|ul|ol|table|h[1-6]|blockquote|section|article|header|footer)\s*>/gi, "\n")
+    .replace(/<[^>]*>/g, "");
+  s = s.replace(/&(#x[0-9a-f]+|#\d+|[a-z]+);/gi, (m, ent) => {
+    const named = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+    const lower = ent.toLowerCase();
+    if (named[lower] !== undefined) return named[lower];
+    if (lower.startsWith("#")) {
+      const n = lower[1] === "x" ? parseInt(lower.slice(2), 16) : parseInt(lower.slice(1), 10);
+      if (n > 0 && n <= 0x10ffff) {
+        try { return String.fromCodePoint(n); } catch { return " "; }
+      }
+      return " ";
+    }
+    return m;
+  });
+  s = s
+    .replace(/[^\S\n]+/g, " ")
+    .split("\n").map((line) => line.trim()).join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+  return truncate(s, MAX_TEXT_CHARS).text;
+}
 // Ambil kode OTP 4-8 digit. Kode dekat kata kunci (otp/kode/verifikasi/code/pin/dll)
 // selalu menang atas angka lain; tahun dan potongan tanggal dibuang.
 function extractOtp(subject, body) {
@@ -6948,14 +6980,16 @@ function extractOtp(subject, body) {
   };
   const scan = (text, from, to, keywordAt, nearKeyword, penalty = 0) => {
     const slice = text.slice(from, to);
-    for (const m of slice.matchAll(/\b(\d{3})[\s-](\d{3})\b|\b\d{4,8}\b/g)) {
+    // Termasuk kode berjarak ala email HTML ber-style ("4 8 2 9 1 5").
+    for (const m of slice.matchAll(/\b(\d(?: \d){3,7})\b|\b(\d{3})[\s-](\d{3})\b|\b\d{4,8}\b/g)) {
       const before = text[from + m.index - 1] || "";
       const before2 = text[from + m.index - 2] || "";
       const after = text[from + m.index + m[0].length] || "";
       if (/[-/]/.test(before) || /[-/]/.test(after)) continue; // potongan tanggal
       if (before === " " && /\d/.test(before2)) continue; // potongan nomor telepon berjarak
       const at = from + m.index;
-      consider(m[1] ? m[1] + m[2] : m[0], keywordAt === null ? at : Math.abs(at - keywordAt) + penalty, nearKeyword);
+      const code = m[1] ? m[1].replace(/ /g, "") : m[2] ? m[2] + m[3] : m[0];
+      consider(code, keywordAt === null ? at : Math.abs(at - keywordAt) + penalty, nearKeyword);
     }
   };
   for (const text of texts) {
@@ -6982,11 +7016,6 @@ function extractOtp(subject, body) {
 function readLinkKeys(request) {
   return [{ key: `read:${clientIp(request)}`, max: RL_IP_MAX, window: RL_IP_WINDOW_MS }];
 }
-function readError(asText) {
-  const message = "Link tidak valid atau sudah dicabut.";
-  if (asText) return textResponse(message, 401);
-  return errorJson(message, 401);
-}
 function textResponse(text, status = 200) {
   return new Response(text, {
     status,
@@ -6997,11 +7026,182 @@ function textResponse(text, status = 200) {
     }
   });
 }
+function escHtml(s) {
+  return String(s ?? "").replace(/[&<>"']/g, (c) =>
+    ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+// Halaman baca (format bawaan /read): OTP besar + email terakhir, diperbarui
+// otomatis tiap 10 detik lewat format=json. Semua isi email di-escape dan di
+// sisi klien hanya ditulis lewat textContent, jadi HTML email tidak pernah jalan.
+function readPageResponse({ email, otp, latest }, status = 200, errorMessage = null) {
+  const nonce = randomHex(16);
+  const csp = [
+    "default-src 'none'",
+    `script-src 'nonce-${nonce}'`,
+    `style-src 'nonce-${nonce}'`,
+    "img-src data:",
+    "connect-src 'self'",
+    "form-action 'none'",
+    "frame-ancestors 'none'",
+    "base-uri 'none'"
+  ].join("; ");
+  const waiting = `Menunggu email OTP baru untuk ${email} (update tiap 3 detik)...`;
+  const arrived = latest
+    ? `Kode diterima · ${latest.subject} · dari ${latest.from} · ${latest.date}`
+    : waiting;
+  const body = errorMessage
+    ? `<section class="card"><div class="key" aria-hidden="true">🔑</div><h1>Link tidak valid</h1><p class="muted">${escHtml(errorMessage)}</p></section>`
+    : `<section class="card">
+    <div class="key" aria-hidden="true">🔑</div>
+    <h1>Kode Verifikasi OTP</h1>
+    <p class="inbox-label">Inbox:</p>
+    <p class="addr" id="addr">${escHtml(email)}</p>
+    <p class="waiting" id="status">${escHtml(otp ? arrived : waiting)}</p>
+    <button class="otp-box" id="otpBox" type="button" ${otp ? "" : "disabled"} aria-label="Salin kode OTP">
+      <span class="otp${otp ? "" : " empty"}" id="otp">${otp ? escHtml(otp.split("").join(" ")) : "- - - - - -"}</span>
+    </button>
+    <p class="hint${otp ? "" : " hidden"}" id="copyHint">Ketuk kode untuk menyalin</p>
+    <button class="btn" id="refreshBtn" type="button">↻ Refresh sekarang</button>
+    <details class="latest${latest ? "" : " hidden"}" id="latestBox">
+      <summary>Email terakhir</summary>
+      <p class="meta"><strong id="subject">${latest ? escHtml(latest.subject) : ""}</strong><br>
+      Dari <span id="from">${latest ? escHtml(latest.from) : ""}</span><br>
+      <span id="date">${latest ? escHtml(latest.date) : ""}</span></p>
+      <pre class="body" id="body">${latest ? escHtml(latest.body) : ""}</pre>
+    </details>
+  </section>
+  <script nonce="${nonce}">
+  (function () {
+    var email = document.getElementById("addr").textContent;
+    var otpEl = document.getElementById("otp");
+    var otpBox = document.getElementById("otpBox");
+    var copyHint = document.getElementById("copyHint");
+    var refreshBtn = document.getElementById("refreshBtn");
+    var statusEl = document.getElementById("status");
+    var currentOtp = otpEl.classList.contains("empty") ? "" : otpEl.textContent.replace(/\\s+/g, "");
+    function fmtDate(s) {
+      var d = new Date(s);
+      return isNaN(d.getTime()) ? (s || "") : d.toLocaleString("id-ID", { dateStyle: "medium", timeStyle: "short" });
+    }
+    var dateEl = document.getElementById("date");
+    if (dateEl.textContent) dateEl.textContent = fmtDate(dateEl.textContent);
+    function render(j) {
+      currentOtp = j.otp || "";
+      otpEl.textContent = currentOtp ? currentOtp.split("").join(" ") : "- - - - - -";
+      otpEl.classList.toggle("empty", !currentOtp);
+      otpBox.disabled = !currentOtp;
+      copyHint.classList.toggle("hidden", !currentOtp);
+      var latest = j.latest;
+      document.getElementById("latestBox").classList.toggle("hidden", !latest);
+      if (latest) {
+        document.getElementById("subject").textContent = latest.subject || "";
+        document.getElementById("from").textContent = latest.from || "";
+        dateEl.textContent = fmtDate(latest.date || latest.created_at || "");
+        document.getElementById("body").textContent = latest.body || latest.snippet || "";
+      }
+      statusEl.textContent = currentOtp && latest
+        ? "Kode diterima · " + (latest.subject || "") + " · dari " + (latest.from || "") + " · " + fmtDate(latest.date || latest.created_at || "")
+        : "Menunggu email OTP baru untuk " + email + " (update tiap 3 detik)...";
+    }
+    function poll() {
+      var u = new URL(location.href);
+      u.searchParams.set("format", "json");
+      return fetch(u.toString(), { headers: { "Accept": "application/json" } })
+        .then(function (r) { if (!r.ok) throw new Error(r.status); return r.json(); })
+        .then(render)
+        .catch(function () {});
+    }
+    refreshBtn.addEventListener("click", function () {
+      refreshBtn.disabled = true;
+      poll().then(function () { refreshBtn.disabled = false; });
+    });
+    otpBox.addEventListener("click", function () {
+      if (!currentOtp) return;
+      function done() {
+        copyHint.textContent = "Kode tersalin ✓";
+        setTimeout(function () { copyHint.textContent = "Ketuk kode untuk menyalin"; }, 1600);
+      }
+      function fallback() {
+        var ta = document.createElement("textarea");
+        ta.value = currentOtp;
+        document.body.appendChild(ta);
+        ta.select();
+        try { document.execCommand("copy"); done(); } catch (e) {}
+        ta.remove();
+      }
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(currentOtp).then(done, fallback);
+      } else fallback();
+    });
+    setInterval(poll, 3000);
+  })();
+  <\/script>`;
+  const html = `<!DOCTYPE html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>${errorMessage ? "Link tidak valid" : "Kode Verifikasi OTP"} · Inbox Gebang</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M8 11h16v11H8zM8 11l8 6.5 8-6.5' fill='none' stroke='white' stroke-width='2' stroke-linejoin='round'/%3E%3C/svg%3E">
+<style nonce="${nonce}">
+*,*::before,*::after{box-sizing:border-box}
+:root{color-scheme:light;--bg:#eef1f7;--card:#fff;--text:#0f172a;--muted:#5b6b82;--green-bg:#dcf7e3;--green:#166534;--blue:#2563eb;--line:#e3e7ed}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#0f1115;--card:#161a20;--text:#e8ecf2;--muted:#9aa4b2;--green-bg:#123524;--green:#86efac;--line:#262c35}}
+body{margin:0;min-height:100dvh;display:grid;place-items:center;padding:24px 16px;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;font-size:16px;line-height:1.5;background:var(--bg);color:var(--text)}
+main{width:100%;max-width:480px}
+.card{background:var(--card);border-radius:24px;padding:36px 32px;box-shadow:0 8px 30px rgba(15,23,42,.08)}
+.key{font-size:52px;line-height:1;margin-bottom:18px}
+h1{margin:0 0 22px;font-size:38px;line-height:1.15;letter-spacing:-.02em}
+.inbox-label{margin:0;color:var(--muted)}
+.addr{margin:0 0 20px;font-weight:700;color:var(--muted);overflow-wrap:anywhere}
+.waiting{margin:0 0 22px;color:var(--muted);overflow-wrap:anywhere}
+.otp-box{display:block;width:100%;border:0;border-radius:16px;background:var(--green-bg);padding:34px 12px;cursor:pointer;font:inherit}
+.otp-box:disabled{cursor:default}
+.otp{font-family:ui-monospace,"SF Mono",Menlo,Consolas,monospace;font-size:34px;font-weight:700;letter-spacing:.12em;color:var(--green);overflow-wrap:anywhere}
+.hint{margin:10px 0 0;text-align:center;font-size:13px;color:var(--muted)}
+.btn{display:block;width:100%;margin-top:18px;min-height:52px;border:0;border-radius:12px;background:var(--blue);color:#fff;font:inherit;font-size:17px;font-weight:700;cursor:pointer}
+.btn:disabled{opacity:.6;cursor:wait}
+.muted{color:var(--muted)}
+.latest{margin-top:22px;border-top:1px solid var(--line);padding-top:14px;font-size:14px}
+.latest summary{cursor:pointer;color:var(--muted);font-weight:600}
+.meta{margin:12px 0;color:var(--muted);overflow-wrap:anywhere}
+.body{margin:0;padding:12px;border-radius:12px;background:var(--bg);font-family:inherit;font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;max-height:40dvh;overflow:auto}
+.hidden{display:none!important}
+@media (max-width:420px){.card{padding:30px 24px}h1{font-size:34px}.otp{font-size:28px}}
+</style>
+</head>
+<body><main>${body}</main></body>
+</html>`;
+  return new Response(html, {
+    status,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "no-store",
+      "Content-Security-Policy": csp,
+      "X-Frame-Options": "DENY",
+      ...SECURITY_HEADERS
+    }
+  });
+}
+function readError(format) {
+  const message = "Link tidak valid atau sudah dicabut.";
+  if (format === "text") return textResponse(message, 401);
+  if (format === "json") return errorJson(message, 401);
+  return readPageResponse({ email: "", otp: null, latest: null }, 401, message);
+}
 async function handleRead(url, request, env) {
-  const asText = url.searchParams.get("format") === "text";
+  // Kontrak format: bawaan = halaman HTML, format=json = JSON, format=text = OTP saja.
+  const formatParam = url.searchParams.get("format");
+  const format = formatParam === "text" ? "text" : formatParam === "json" ? "json" : "html";
   const keys = readLinkKeys(request);
   const wait = await lockedFor(env, keys);
-  if (wait) return asText ? textResponse("Terlalu banyak percobaan. Coba lagi nanti.", 429) : tooMany(wait);
+  if (wait) {
+    const message = "Terlalu banyak percobaan. Coba lagi nanti.";
+    if (format === "text") return textResponse(message, 429);
+    if (format === "json") return tooMany(wait);
+    return readPageResponse({ email: "", otp: null, latest: null }, 429, message);
+  }
   const email = normalizeReadEmail(url.searchParams.get("email") || "", env);
   const key = url.searchParams.get("key") || "";
   let matched = null;
@@ -7017,7 +7217,7 @@ async function handleRead(url, request, env) {
   }
   if (!matched) {
     await recordFailure(env, keys);
-    return readError(asText);
+    return readError(format);
   }
   // Catat pemakaian terakhir, tapi paling sering sejam sekali supaya polling
   // OTP tidak menghabiskan kuota tulis D1.
@@ -7027,20 +7227,27 @@ async function handleRead(url, request, env) {
   ).bind(new Date().toISOString(), matched.id, staleBefore).run();
   const local = email.slice(0, email.lastIndexOf("@"));
   const row = await env.DB.prepare(
-    "SELECT from_addr, subject, date_text, snippet, text_body, created_at FROM emails " +
+    "SELECT from_addr, subject, date_text, snippet, text_body, html_body, created_at FROM emails " +
     "WHERE lower(to_addr) = ? OR lower(to_addr) GLOB ? ORDER BY created_at DESC, id DESC LIMIT 1"
   ).bind(email, `${local}+*@${mailDomain(env)}`).first();
+  // Email HTML-only: text_body/snippet kosong, isi (termasuk kode) ada di HTML.
+  const htmlText = row ? stripHtmlToText(row.html_body) : "";
+  const textBody = row && row.text_body && row.text_body.trim() ? row.text_body : "";
   const latest = row ? {
     from: row.from_addr,
     subject: row.subject,
     date: row.date_text || row.created_at,
-    snippet: row.snippet,
-    body: row.text_body || row.snippet || "",
+    snippet: row.snippet || makeSnippet(textBody || htmlText),
+    body: textBody || htmlText || row.snippet || "",
     created_at: row.created_at
   } : null;
-  const otp = latest ? extractOtp(latest.subject, latest.body || latest.snippet) : null;
-  if (asText) return otp ? textResponse(otp) : textResponse("", 404);
-  return json({ email, otp, latest });
+  // OTP dicari di teks DAN HTML terstrip: kode kadang hanya tampil di versi HTML.
+  const otp = latest
+    ? extractOtp(latest.subject, [textBody, htmlText, latest.snippet].filter(Boolean).join("\n"))
+    : null;
+  if (format === "text") return otp ? textResponse(otp) : textResponse("", 404);
+  if (format === "json") return json({ email, otp, latest });
+  return readPageResponse({ email, otp, latest });
 }
 async function handleReadLinks(request, env, url, path) {
   await ensureReadLinksTable(env);

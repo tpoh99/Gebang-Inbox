@@ -20,10 +20,10 @@ async function loggedIn() {
   expect(res.status).toBe(200);
   return res.headers.get("Set-Cookie").split(";")[0];
 }
-async function addEmail(id, to, { subject = "Subjek", snippet = "", body = "", createdAt = new Date().toISOString() } = {}) {
+async function addEmail(id, to, { subject = "Subjek", snippet = "", body = "", html = "", createdAt = new Date().toISOString() } = {}) {
   await env.DB.prepare(
-    "INSERT INTO emails (id, from_addr, to_addr, subject, snippet, text_body, html_body, is_read, created_at) VALUES (?, 'pengirim@x.com', ?, ?, ?, ?, '', 0, ?)"
-  ).bind(id, to, subject, snippet, body, createdAt).run();
+    "INSERT INTO emails (id, from_addr, to_addr, subject, snippet, text_body, html_body, is_read, created_at) VALUES (?, 'pengirim@x.com', ?, ?, ?, ?, ?, 0, ?)"
+  ).bind(id, to, subject, snippet, body, html, createdAt).run();
 }
 async function createLink(cookie, email) {
   const res = await req("/api/read-links", { method: "POST", body: { email }, cookie });
@@ -31,7 +31,7 @@ async function createLink(cookie, email) {
   return res.json();
 }
 const keyOf = (link) => new URL(link).searchParams.get("key");
-const read = (email, key, extra = "") =>
+const read = (email, key, extra = "&format=json") =>
   req(`/read?email=${encodeURIComponent(email)}&key=${encodeURIComponent(key)}${extra}`);
 
 beforeEach(async () => {
@@ -157,6 +157,49 @@ describe("GET /read", () => {
     expect(await res.text()).toBe("482915");
   });
 
+  it("email HTML-only (ala Meta): OTP + body dari html_body, script/style tidak bocor", async () => {
+    const cookie = await loggedIn();
+    const { link } = await createLink(cookie, "meta@example.com");
+    await addEmail("html1", "meta@example.com", {
+      subject: "Your confirmation code for Meta Account email change",
+      snippet: "",
+      body: "",
+      html:
+        "<html><head><style>.code{letter-spacing:8px} /* 999999 */</style>" +
+        '<script>var x = "888888 confirmation code";</script></head>' +
+        "<body><div>Hi &amp; welcome,</div>" +
+        "<p>Your confirmation code for Meta Account email change is:</p>" +
+        '<div class="code" style="font-size:32px">4&nbsp;8&nbsp;2&nbsp;9&nbsp;1&nbsp;5</div>' +
+        "<p>Ignore &#105;f this wasn&#x27;t you.</p></body></html>"
+    });
+    const j = await (await read("meta@example.com", keyOf(link))).json();
+    expect(j.otp).toBe("482915");
+    expect(j.latest.body).toContain("Your confirmation code");
+    expect(j.latest.body).toContain("4 8 2 9 1 5");
+    expect(j.latest.body).toContain("Hi & welcome");
+    expect(j.latest.body).toContain("Ignore if this wasn't you.");
+    expect(j.latest.body).not.toContain("999999");
+    expect(j.latest.body).not.toContain("888888");
+    expect(j.latest.body).not.toContain("<div");
+    expect(j.latest.snippet).not.toBe("");
+    const text = await read("meta@example.com", keyOf(link), "&format=text");
+    expect(text.status).toBe(200);
+    expect(await text.text()).toBe("482915");
+  });
+
+  it("text + HTML ada tapi kode hanya di HTML: OTP ketemu, body tetap teks biasa", async () => {
+    const cookie = await loggedIn();
+    const { link } = await createLink(cookie, "campur@example.com");
+    await addEmail("mix1", "campur@example.com", {
+      subject: "Verifikasi",
+      body: "Halo, buka versi HTML untuk melihat kodenya.",
+      html: "<p>Kode verifikasi kamu <b>731905</b></p>"
+    });
+    const j = await (await read("campur@example.com", keyOf(link))).json();
+    expect(j.otp).toBe("731905");
+    expect(j.latest.body).toBe("Halo, buka versi HTML untuk melihat kodenya.");
+  });
+
   it("key salah, alamat tak dikenal, dan domain lain → error generik yang sama", async () => {
     const cookie = await loggedIn();
     const { link } = await createLink(cookie, "toko@example.com");
@@ -195,6 +238,58 @@ describe("GET /read", () => {
     }
     expect((await req(`/read?email=toko%40example.com&key=${keyOf(link)}`, { ip })).status).toBe(429);
     expect((await read("toko@example.com", keyOf(link))).status).toBe(200);
+  });
+});
+
+describe("GET /read halaman HTML (format bawaan)", () => {
+  it("halaman OTP: alamat, kode besar, salin, refresh, polling 3 detik; isi email ter-escape", async () => {
+    const cookie = await loggedIn();
+    const { link } = await createLink(cookie, "toko@example.com");
+    await addEmail("xss1", "toko@example.com", {
+      subject: '<script>alert("xss")</script> Kode verifikasi',
+      body: 'Kode OTP kamu 482915. <img src=x onerror="alert(1)"> & "kutip"'
+    });
+    const res = await read("toko@example.com", keyOf(link), "");
+    expect(res.status).toBe(200);
+    expect(res.headers.get("Content-Type")).toContain("text/html");
+    expect(res.headers.get("Cache-Control")).toContain("no-store");
+    expect(res.headers.get("Content-Security-Policy")).toContain("script-src 'nonce-");
+    const html = await res.text();
+    expect(html).toContain("Kode Verifikasi OTP");
+    expect(html).toContain("Inbox:");
+    expect(html).toContain("toko@example.com");
+    expect(html).toContain("4 8 2 9 1 5");
+    expect(html).toContain("Ketuk kode untuk menyalin");
+    expect(html).toContain("Refresh sekarang");
+    expect(html).toContain("setInterval(poll, 3000)");
+    expect(html).toContain('searchParams.set("format", "json")');
+    // Payload email tidak boleh tampil mentah / bisa jalan.
+    expect(html).not.toContain('<script>alert("xss")</script>');
+    expect(html).not.toContain('<img src=x onerror=');
+    expect(html).toContain("&lt;script&gt;");
+    expect(html).toContain("&lt;img");
+    // format=json dan format=text tetap seperti sebelumnya.
+    const j = await (await read("toko@example.com", keyOf(link), "&format=json")).json();
+    expect(j.otp).toBe("482915");
+    expect(await (await read("toko@example.com", keyOf(link), "&format=text")).text()).toBe("482915");
+  });
+
+  it("belum ada kode: teks menunggu + placeholder strip; key salah → halaman error generik", async () => {
+    const cookie = await loggedIn();
+    const { link } = await createLink(cookie, "kosong@example.com");
+    const res = await read("kosong@example.com", keyOf(link), "");
+    expect(res.status).toBe(200);
+    const html = await res.text();
+    expect(html).toContain("Menunggu email OTP baru untuk kosong@example.com (update tiap 3 detik)...");
+    expect(html).toContain("- - - - - -");
+    expect(html).toContain("Refresh sekarang");
+
+    const wrong = await read("kosong@example.com", "0".repeat(32), "");
+    expect(wrong.status).toBe(401);
+    expect(wrong.headers.get("Content-Type")).toContain("text/html");
+    const wrongHtml = await wrong.text();
+    expect(wrongHtml).toContain("Link tidak valid atau sudah dicabut.");
+    expect(wrongHtml).not.toContain("kosong@example.com");
   });
 });
 
