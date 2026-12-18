@@ -179,6 +179,18 @@ input[aria-invalid="true"] { border-color: var(--danger); }
 .addr-list .tag, .addr-list .count { font-size: 12px; color: var(--muted); white-space: nowrap; }
 .btn.small { min-height: 30px; padding: 0 12px; font-size: 12px; }
 #addrMsg { margin-top: 10px; font-size: 14px; }
+.link-zone { max-width: 560px; }
+.link-add { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 16px; }
+.link-add input[type="text"] { flex: 1 1 220px; min-width: 0; }
+.settings form.link-add { max-width: none; }
+.settings .link-add .btn, .settings .link-list .btn, .settings .link-result .btn { margin-top: 0; }
+.link-result { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 14px; }
+.link-result input { flex: 1 1 260px; min-width: 0; font-family: var(--mono); font-size: 12px; }
+.link-list { list-style: none; margin: 14px 0 0; padding: 0; border-top: 1px solid var(--line); }
+.link-list li { display: flex; align-items: center; gap: 10px; min-height: 48px; border-bottom: 1px solid var(--line); font-size: 14px; }
+.link-list .addr { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: var(--mono); font-size: 13px; }
+.link-list .meta-note { font-size: 12px; color: var(--muted); white-space: nowrap; }
+#linkMsg { margin-top: 10px; font-size: 14px; }
 .danger-zone { margin-top: 40px; padding-top: 4px; border-top: 1px solid var(--line); }
 .note { margin: 16px 0 0; padding: 10px 12px; border-radius: 8px; background: var(--panel); font-size: 13px; color: var(--muted); }
 .code-box { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 20px; margin: 24px 0 0; padding: 16px 18px; border-radius: 12px; background: var(--accent-soft); border: 1px solid var(--accent-line); }
@@ -612,6 +624,17 @@ function openSettings() {
     + '<p id="addrMsg" class="hidden" role="status" aria-live="polite"></p>'
     + '<ul id="addrList" class="addr-list" aria-label="Alamat terdaftar"><li class="muted">Memuat...</li></ul>'
     + '<div id="unlistedBox"></div></section>'
+    + '<section class="link-zone" aria-labelledby="linkTitle"><h3 id="linkTitle">Link baca per alamat</h3>'
+    + '<p class="muted">Link untuk dibagikan: siapa pun yang memegangnya bisa membaca email terakhir dan kode OTP satu alamat itu saja, tanpa login, berlaku sampai kamu cabut manual. Jangan bagikan ke orang yang tidak kamu percaya.</p>'
+    + '<form id="linkForm" class="link-add" novalidate><label for="linkEmail" class="sr">Alamat email</label>'
+    + '<input id="linkEmail" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="nama-alamat" maxlength="320">'
+    + '<button type="submit" class="btn primary">Buat link</button></form>'
+    + '<p class="field-hint">Isi nama alamatnya saja atau alamat lengkapnya. Link berlaku sampai kamu cabut manual, tidak kedaluwarsa sendiri. Alamatnya otomatis didaftarkan supaya emailnya diterima.</p>'
+    + '<div id="linkResult" class="link-result hidden"><label for="linkUrl" class="sr">Link yang baru dibuat</label>'
+    + '<input id="linkUrl" type="text" readonly><button type="button" id="linkCopy" class="btn">Salin link</button></div>'
+    + '<p id="linkOnce" class="field-hint hidden">Link ini hanya ditampilkan sekali. Salin sekarang, kalau hilang buat link baru.</p>'
+    + '<p id="linkMsg" class="hidden" role="status" aria-live="polite"></p>'
+    + '<ul id="linkList" class="link-list" aria-label="Link baca yang pernah dibuat"><li class="muted">Memuat...</li></ul></section>'
     + '<form id="pwForm" novalidate aria-labelledby="pwTitle"><h3 id="pwTitle">Ganti password</h3>'
     + '<p class="muted">Setelah diganti, perangkat lain otomatis keluar. Perangkat ini tetap masuk.</p>'
     + pwField("pwCurrent", "Password saat ini", "current-password")
@@ -624,6 +647,7 @@ function openSettings() {
     + '<p class="muted">Termasuk perangkat ini. Pakai kalau kamu lupa keluar di HP atau komputer lain.</p>'
     + '<button type="button" id="logoutAllBtn" class="btn danger">Keluar dari semua perangkat</button></section></article>';
   setupAllowlist();
+  setupReadLinks();
   var form = document.getElementById("pwForm");
   var msg = document.getElementById("pwMsg");
   var fields = ["pwCurrent", "pwNext", "pwConfirm"].map(function (id) { return document.getElementById(id); });
@@ -747,6 +771,61 @@ function setupAllowlist() {
         render(j); say("Dihapus: " + addr, false);
       }).catch(function (e) { del.disabled = false; say(e.message, true); });
     }
+  });
+}
+
+function setupReadLinks() {
+  var list = document.getElementById("linkList");
+  var msg = document.getElementById("linkMsg");
+  var emailInput = document.getElementById("linkEmail");
+  function say(text, isError) {
+    msg.textContent = text;
+    msg.className = isError ? "error" : "ok";
+  }
+  function render(j) {
+    if (!j.links.length) {
+      list.innerHTML = '<li class="muted">Belum ada link baca.</li>';
+      return;
+    }
+    var html = "";
+    j.links.forEach(function (l) {
+      var note = l.revoked ? "dicabut" : "berlaku sampai dicabut";
+      html += '<li><span class="addr">' + esc(l.email) + '</span><span class="meta-note">' + esc(note) + "</span>"
+        + (l.revoked ? "" : '<button type="button" class="btn small danger" data-revoke="' + esc(l.id) + '" aria-label="Cabut link ' + esc(l.email) + '">Cabut</button>')
+        + "</li>";
+    });
+    list.innerHTML = html;
+  }
+  function load() {
+    api("/api/read-links").then(render).catch(function (e) { say("Gagal memuat link: " + e.message, true); });
+  }
+  load();
+  document.getElementById("linkForm").addEventListener("submit", function (ev) {
+    ev.preventDefault();
+    var email = emailInput.value.trim();
+    if (!email) { say("Tulis alamatnya dulu.", true); emailInput.focus(); return; }
+    var btn = this.querySelector('button[type="submit"]');
+    btn.disabled = true; btn.textContent = "Membuat...";
+    api("/api/read-links", { method: "POST", body: { email: email } }).then(function (j) {
+      document.getElementById("linkUrl").value = j.link;
+      show("linkResult"); show("linkOnce");
+      say("Link dibuat untuk " + j.email + ", berlaku sampai kamu cabut manual.", false);
+      load();
+    }).catch(function (e) {
+      if (e.status === 401 && e.message === "Belum login.") { showLogin(); return; }
+      say(e.message, true);
+    }).then(function () { btn.disabled = false; btn.textContent = "Buat link"; });
+  });
+  document.getElementById("linkCopy").addEventListener("click", function () {
+    copyText(document.getElementById("linkUrl").value, this);
+  });
+  list.addEventListener("click", function (ev) {
+    var btn = ev.target.closest("[data-revoke]");
+    if (!btn) return;
+    btn.disabled = true;
+    api("/api/read-links/" + encodeURIComponent(btn.getAttribute("data-revoke")), { method: "DELETE" }).then(function () {
+      say("Link sudah dicabut.", false); load();
+    }).catch(function (e) { btn.disabled = false; say(e.message, true); });
   });
 }
 
@@ -6827,6 +6906,207 @@ async function handleAllowlist(request, env, path) {
   }
   return null;
 }
+// --- link baca per alamat (/read?email=...&key=...) ---
+// Siapa pun yang memegang link bisa membaca email TERAKHIR satu alamat itu saja
+// (termasuk OTP-nya) sampai link dicabut manual (tidak kedaluwarsa). Key acak 128-bit hanya
+// ditampilkan sekali saat dibuat; di D1 yang disimpan cuma hash SHA-256-nya.
+var readLinksTableReady = false;
+async function ensureReadLinksTable(env) {
+  if (readLinksTableReady) return;
+  await env.DB.batch([
+    env.DB.prepare(
+      "CREATE TABLE IF NOT EXISTS read_links (id TEXT PRIMARY KEY, email TEXT NOT NULL, key_hash TEXT NOT NULL, " +
+      "created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ', 'now')), expires_at TEXT, " +
+      "revoked_at TEXT, last_used_at TEXT)"
+    ),
+    env.DB.prepare("CREATE INDEX IF NOT EXISTS idx_read_links_email ON read_links (email, created_at DESC)")
+  ]);
+  readLinksTableReady = true;
+}
+// Alamat lengkap @domain-sendiri -> bentuk dasarnya ("nama+tag@domain" = "nama@domain"),
+// atau null kalau bukan alamat domain ini / formatnya tidak valid.
+function normalizeReadEmail(input, env) {
+  if (typeof input !== "string") return null;
+  const s = input.trim().toLowerCase();
+  if (!s.includes("@")) return null;
+  const local = normalizeLocal(baseAddress(s), env);
+  return local ? `${local}@${mailDomain(env)}` : null;
+}
+// Ambil kode OTP 4-8 digit. Kode dekat kata kunci (otp/kode/verifikasi/code/pin/dll)
+// selalu menang atas angka lain; tahun dan potongan tanggal dibuang.
+function extractOtp(subject, body) {
+  const texts = [String(subject || ""), String(body || "")];
+  const keyword = /(?:otp|one[- ]?time|passcode|verifikasi|verification|verify|kode|code|pin)/gi;
+  const candidates = [];
+  const consider = (code, dist, nearKeyword) => {
+    if (!code) return;
+    if (code.length === 4) {
+      const n = Number(code);
+      if (n >= 1900 && n <= 2099 && !nearKeyword) return; // tahun, bukan OTP
+    }
+    candidates.push({ code, dist, nearKeyword });
+  };
+  const scan = (text, from, to, keywordAt, nearKeyword, penalty = 0) => {
+    const slice = text.slice(from, to);
+    for (const m of slice.matchAll(/\b(\d{3})[\s-](\d{3})\b|\b\d{4,8}\b/g)) {
+      const before = text[from + m.index - 1] || "";
+      const before2 = text[from + m.index - 2] || "";
+      const after = text[from + m.index + m[0].length] || "";
+      if (/[-/]/.test(before) || /[-/]/.test(after)) continue; // potongan tanggal
+      if (before === " " && /\d/.test(before2)) continue; // potongan nomor telepon berjarak
+      const at = from + m.index;
+      consider(m[1] ? m[1] + m[2] : m[0], keywordAt === null ? at : Math.abs(at - keywordAt) + penalty, nearKeyword);
+    }
+  };
+  for (const text of texts) {
+    keyword.lastIndex = 0;
+    let m;
+    while ((m = keyword.exec(text))) {
+      // Jendela sesudah kata kunci ("kode kamu 482915") dan sedikit sebelumnya
+      // ("482915 adalah kode verifikasi kamu").
+      scan(text, m.index + m[0].length, Math.min(text.length, m.index + m[0].length + 90), m.index, true);
+      // Kode sebelum kata kunci hanya cadangan: kode sesudah kata kunci selalu menang.
+      scan(text, Math.max(0, m.index - 40), m.index, m.index, true, 500);
+    }
+  }
+  if (!candidates.length) {
+    for (const text of texts) scan(text, 0, text.length, null, false);
+    if (!candidates.length) return null;
+    // Tanpa kata kunci: utamakan 6 digit (paling umum), lalu yang paling awal.
+    candidates.sort((a, b) => (b.code.length === 6) - (a.code.length === 6) || a.dist - b.dist);
+    return candidates[0].code;
+  }
+  candidates.sort((a, b) => a.dist - b.dist || (b.code.length === 6) - (a.code.length === 6));
+  return candidates[0].code;
+}
+function readLinkKeys(request) {
+  return [{ key: `read:${clientIp(request)}`, max: RL_IP_MAX, window: RL_IP_WINDOW_MS }];
+}
+function readError(asText) {
+  const message = "Link tidak valid atau sudah dicabut.";
+  if (asText) return textResponse(message, 401);
+  return errorJson(message, 401);
+}
+function textResponse(text, status = 200) {
+  return new Response(text, {
+    status,
+    headers: {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+      ...SECURITY_HEADERS
+    }
+  });
+}
+async function handleRead(url, request, env) {
+  const asText = url.searchParams.get("format") === "text";
+  const keys = readLinkKeys(request);
+  const wait = await lockedFor(env, keys);
+  if (wait) return asText ? textResponse("Terlalu banyak percobaan. Coba lagi nanti.", 429) : tooMany(wait);
+  const email = normalizeReadEmail(url.searchParams.get("email") || "", env);
+  const key = url.searchParams.get("key") || "";
+  let matched = null;
+  if (email && key.length >= 16 && key.length <= 128) {
+    await ensureReadLinksTable(env);
+    const rows = await env.DB.prepare(
+      "SELECT id, key_hash FROM read_links WHERE email = ? AND revoked_at IS NULL ORDER BY created_at DESC LIMIT 100"
+    ).bind(email).all();
+    const hash = await sha256Hex(key);
+    for (const row of rows.results || []) {
+      if (constantTimeEqual(hash, row.key_hash)) matched = row;
+    }
+  }
+  if (!matched) {
+    await recordFailure(env, keys);
+    return readError(asText);
+  }
+  // Catat pemakaian terakhir, tapi paling sering sejam sekali supaya polling
+  // OTP tidak menghabiskan kuota tulis D1.
+  const staleBefore = new Date(Date.now() - 60 * 60 * 1e3).toISOString();
+  await env.DB.prepare(
+    "UPDATE read_links SET last_used_at = ? WHERE id = ? AND (last_used_at IS NULL OR last_used_at < ?)"
+  ).bind(new Date().toISOString(), matched.id, staleBefore).run();
+  const local = email.slice(0, email.lastIndexOf("@"));
+  const row = await env.DB.prepare(
+    "SELECT from_addr, subject, date_text, snippet, text_body, created_at FROM emails " +
+    "WHERE lower(to_addr) = ? OR lower(to_addr) GLOB ? ORDER BY created_at DESC, id DESC LIMIT 1"
+  ).bind(email, `${local}+*@${mailDomain(env)}`).first();
+  const latest = row ? {
+    from: row.from_addr,
+    subject: row.subject,
+    date: row.date_text || row.created_at,
+    snippet: row.snippet,
+    body: row.text_body || row.snippet || "",
+    created_at: row.created_at
+  } : null;
+  const otp = latest ? extractOtp(latest.subject, latest.body || latest.snippet) : null;
+  if (asText) return otp ? textResponse(otp) : textResponse("", 404);
+  return json({ email, otp, latest });
+}
+async function handleReadLinks(request, env, url, path) {
+  await ensureReadLinksTable(env);
+  if (request.method === "GET" && path === "/api/read-links") {
+    const rows = await env.DB.prepare(
+      "SELECT id, email, created_at, expires_at, revoked_at, last_used_at FROM read_links ORDER BY created_at DESC, id DESC LIMIT 100"
+    ).all();
+    return json({
+      links: (rows.results || []).map((r) => ({
+        id: r.id,
+        email: r.email,
+        created_at: r.created_at,
+        expires_at: r.expires_at,
+        revoked: r.revoked_at !== null,
+        revoked_at: r.revoked_at,
+        last_used_at: r.last_used_at
+      }))
+    });
+  }
+  if (request.method === "POST" && path === "/api/read-links") {
+    const body = await readJson(request);
+    if (!body) return errorJson("Body harus JSON.", 400);
+    // UI boleh mengirim nama saja ("nama") atau alamat lengkap; API menerima keduanya.
+    const raw = typeof body.email === "string" && !body.email.includes("@")
+      ? `${body.email.trim()}@${mailDomain(env)}`
+      : body.email;
+    const email = normalizeReadEmail(raw, env);
+    if (!email) return errorJson(`Alamat tidak valid. Pakai alamat @${mailDomain(env)}.`, 400);
+    // Pastikan alamatnya benar-benar diterima: daftarkan ke allowlist (alamat utama
+    // selalu diterima, jadi tidak perlu didaftarkan). Ini berlaku walau mode
+    // allowlist sedang mati, supaya alamat tetap diterima kalau mode itu diaktifkan.
+    if (email !== mainAddress(env)) {
+      const existing = await env.DB.prepare("SELECT addr FROM addresses WHERE addr = ?").bind(email).first();
+      if (!existing) {
+        const count = await env.DB.prepare("SELECT COUNT(*) AS c FROM addresses").first();
+        if ((count?.c ?? 0) >= ALLOWLIST_MAX) return errorJson(`Maksimal ${ALLOWLIST_MAX} alamat terdaftar.`, 400);
+        await env.DB.prepare("INSERT OR IGNORE INTO addresses (addr) VALUES (?)").bind(email).run();
+      }
+    }
+    const id = randomHex(12);
+    const key = randomHex(16); // 128-bit
+    const now = new Date();
+    await env.DB.prepare(
+      "INSERT INTO read_links (id, email, key_hash, created_at, expires_at) VALUES (?, ?, ?, ?, ?)"
+    ).bind(id, email, await sha256Hex(key), now.toISOString(), null).run();
+    return json({
+      id,
+      email,
+      created_at: now.toISOString(),
+      expires_at: null,
+      link: `${url.origin}/read?email=${encodeURIComponent(email)}&key=${key}`
+    });
+  }
+  const del = path.match(/^\/api\/read-links\/([^/]+)$/);
+  if (del && request.method === "DELETE") {
+    const id = decodeId(del[1]);
+    if (id === null) return errorJson("ID link tidak valid.", 400);
+    const row = await env.DB.prepare("SELECT id FROM read_links WHERE id = ?").bind(id).first();
+    if (!row) return errorJson("Link tidak ditemukan.", 404);
+    await env.DB.prepare(
+      "UPDATE read_links SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL"
+    ).bind(new Date().toISOString(), id).run();
+    return json({ ok: true, id, revoked: true });
+  }
+  return null;
+}
 var index_default = {
   // ---------- HTTP: UI + API ----------
   async fetch(request, env) {
@@ -6834,6 +7114,7 @@ var index_default = {
     const path = url.pathname;
     if (request.method === "GET" && path === "/") return htmlResponse();
     if (request.method === "GET" && path === "/health") return json({ ok: true });
+    if (request.method === "GET" && path === "/read") return handleRead(url, request, env);
     if (crossOriginWrite(request, url)) return errorJson("Permintaan lintas situs ditolak.", 403);
     if (request.method === "GET" && path === "/api/me") {
       const authed = !await authenticate(request, env);
@@ -6851,6 +7132,13 @@ var index_default = {
     if (!path.startsWith("/api/")) return errorJson("Tidak ditemukan.", 404);
     const blocked = await authenticate(request, env);
     if (blocked) return blocked;
+    if (path === "/api/read-links" || path.startsWith("/api/read-links/")) {
+      // Membuat/mencabut link baca hanya lewat sesi login, bukan API key.
+      if (getApiKey(request)) return errorJson("Link baca hanya bisa dikelola lewat sesi login.", 403);
+      const res = await handleReadLinks(request, env, url, path);
+      if (res) return res;
+      return errorJson("Tidak ditemukan.", 404);
+    }
     if (request.method === "POST" && path === "/api/password") {
       if (getApiKey(request)) return errorJson("Ganti password hanya lewat sesi login.", 403);
       return handleChangePassword(request, env);
